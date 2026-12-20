@@ -25,6 +25,7 @@ const gitExecutable = realpathSync(gitPath);
 function fixture(t: TestContext, options: {
   modify?: (repo: string, git: (...args: string[]) => string, signal?: AbortSignal) => void | Promise<void>;
   expectedBaseline?: string;
+  additionalEditableFiles?: readonly string[];
   onCheckpoint?: (record: NightFixCheckpoint) => void | Promise<void>;
   afterTests?: (repo: string) => void;
   answer?: (request: ModelRequest) => ModelResponse;
@@ -39,6 +40,8 @@ function fixture(t: TestContext, options: {
   const tests = '[{"subtotal":100,"expected":90},{"subtotal":40,"expected":36}]\n';
   writeFileSync(join(repo, 'cart.json'), '{"discountPercent":0}\n');
   writeFileSync(join(repo, 'extra.json'), '{}\n');
+  const additionalEditableFiles = options.additionalEditableFiles ?? [];
+  for (const file of additionalEditableFiles) writeFileSync(join(repo, file), '{}\n');
   writeFileSync(join(repo, 'tests/cart-cases.json'), tests);
   writeFileSync(join(repo, '.gitignore'), '*.ignored\n');
   git('init', '--quiet', '--initial-branch=main');
@@ -56,8 +59,8 @@ function fixture(t: TestContext, options: {
   } };
   const budget = options.budget ?? new RoutingBudget();
   const workflow = createNightFixWorkflow({
-    scope: { workspacePath: repo, gitExecutable, editableFiles: ['cart.json', 'extra.json'], testFiles: ['tests/cart-cases.json'],
-      expectedBaseline: options.expectedBaseline },
+    scope: { workspacePath: repo, gitExecutable, editableFiles: ['cart.json', 'extra.json', ...additionalEditableFiles],
+      testFiles: ['tests/cart-cases.json'], expectedBaseline: options.expectedBaseline },
     tirion: { authorizedRoot: root, executablePath: join(root, 'unused-tirion.exe') }, budget,
     verificationSuiteId: 'cart-regression', onCheckpoint: options.onCheckpoint,
     async runTests(workspace, signal) {
@@ -119,6 +122,34 @@ test('Omega executes planner, validation, restricted repair and independent veri
     assert.equal(event.issueId, issue.issueId);
     assert.equal(event.attemptId, result.attemptId);
     assert.ok(Number.isFinite(Date.parse(event.timestamp)));
+  }
+});
+
+test('verified paths retain code unit order across plan and write orders', async (t) => {
+  const expected = ['Z-config.json', 'cart.json', 'extra.json'];
+  for (const files of [['extra.json', 'cart.json', 'Z-config.json'], ['cart.json', 'Z-config.json', 'extra.json']]) {
+    await t.test(files.join(', '), async (t) => {
+      const records: NightFixCheckpoint[] = [];
+      const { workflow, calls } = fixture(t, {
+        additionalEditableFiles: ['Z-config.json'],
+        answer: () => ({ content: JSON.stringify({ ...plan, files }) }),
+        modify(repo) {
+          for (const file of files) {
+            if (file === 'cart.json') fixCart(repo);
+            else writeFileSync(join(repo, file), '{"changed":true}\n');
+          }
+        },
+        onCheckpoint(record) { records.push(record); },
+      });
+      const result = await workflow.run(issue);
+      assert.equal(result.status, 'verified', JSON.stringify(result));
+      assert.deepEqual(calls, ['planner', 'repair', 'tests']);
+      assert.deepEqual(result.changedFiles, expected);
+      const finished = records.at(-1);
+      assert.equal(finished?.omega.phase, 'finished');
+      const nodes = finished.omega.state.nodes as { verifier: { content: { changedFiles: string[] } } };
+      assert.deepEqual(nodes.verifier.content.changedFiles, expected);
+    });
   }
 });
 

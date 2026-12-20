@@ -61,7 +61,12 @@ function identical(left: Entry | undefined, right: Entry | undefined): boolean {
 
 function changed(before: Snapshot, after: Snapshot): string[] {
   return [...new Set([...before.entries.keys(), ...after.entries.keys()])]
-    .filter((path) => !identical(before.entries.get(path), after.entries.get(path))).sort();
+    .filter((path) => !identical(before.entries.get(path), after.entries.get(path)))
+    .sort((left, right) => {
+      // Match the default sort's UTF-16 code unit ordering, independent of locale.
+      if (left === right) return 0;
+      return left < right ? -1 : 1;
+    });
 }
 
 async function snapshot(scope: RepairScope, signal: AbortSignal, baseline?: Snapshot): Promise<Snapshot> {
