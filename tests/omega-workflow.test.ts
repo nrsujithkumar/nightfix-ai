@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
-import { test, type TestContext } from 'node:test';
+import { before, test, type TestContext } from 'node:test';
 import type { ModelProvider, ModelRequest, ModelResponse } from '@future-agi/omega-core';
 import { createNightFixWorkflow, type NightFixCheckpoint, type RepairTask } from '../src/integrations/omega-workflow.js';
 import { TirionError, type TirionRepairRequest, type TirionRepairResult } from '../src/integrations/tirion.js';
@@ -16,11 +16,14 @@ const receipt: TirionRepairResult = { status: 'verification_required', result: {
   schema_version: 1, session_id: 'test-session', outcome: { status: 'completed' }, exit_code: 0,
   usage: {}, effective_model: 'qwen3.5:9b', model_steps: 2, sandbox_degraded: false, approval_bypass: false,
 } };
-const gitName = process.platform === 'win32' ? 'git.exe' : 'git';
-const gitPath = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute)
-  .map((dir) => join(dir, gitName)).find(existsSync);
-assert.ok(gitPath, 'Git must be installed on PATH to run the workflow tests');
-const gitExecutable = realpathSync(gitPath);
+let gitExecutable: string;
+before(() => {
+  const gitName = process.platform === 'win32' ? 'git.exe' : 'git';
+  const gitPath = (process.env.PATH ?? '').split(delimiter).filter(isAbsolute)
+    .map((dir) => join(dir, gitName)).find(existsSync);
+  assert.ok(gitPath, 'Git must be installed on PATH to run the workflow tests');
+  gitExecutable = realpathSync(gitPath);
+});
 
 function fixture(t: TestContext, options: {
   modify?: (repo: string, git: (...args: string[]) => string, signal?: AbortSignal) => void | Promise<void>;
