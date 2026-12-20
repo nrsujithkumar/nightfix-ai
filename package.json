@@ -9,6 +9,8 @@
   },
   "scripts": {
     "dev": "tsx src/index.ts",
+    "smoke:tirion": "tsx scripts/tirion-smoke.ts",
+    "smoke:professor": "tsx scripts/professor-smoke.ts",
     "start": "node dist/index.js",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
