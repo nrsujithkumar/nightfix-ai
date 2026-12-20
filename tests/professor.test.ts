@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
 import { createProfessorAdapter, type ConsultationRequest } from '../src/integrations/professor.js';
 import type { TirionRunner } from '../src/integrations/tirion.js';
-import { RoutingBudget, type RoutingOptions } from '../src/model-routing.js';
+import { RoutingBudget, type CloudStop, type RoutingOptions } from '../src/model-routing.js';
 
 const evidence = { summary: 'Cart subtotal excludes the last item.', verification: ['Subtotal test failed independently.'], files: [{ path: 'src/cart.ts', excerpt: 'return items.slice(0, -1);' }] };
 const advice = { rootCause: 'An off-by-one slice removes the last item.', affectedFiles: ['src/cart.ts'], repairSteps: ['Include the last item.'], risks: ['An empty cart must still total zero.'], regressionTests: ['Cover one and two items.'], acceptanceCriteria: ['Every item contributes once.'] };
@@ -173,6 +175,57 @@ test('rate limits, quota errors, and opaque process failures stop cloud escalati
     const other = { ...request, issueId, approval: { ...request.approval, issueId } };
     assert.equal((await adapter.consult(other)).decision.reason, 'cloud_stopped');
     assert.equal(calls.length, 1);
+  }
+});
+
+test('cleanup failure withholds advice, preserves the original error and finishes the reservation once', async (t) => {
+  for (const [name, reply, code, stop] of [
+    ['valid advice', {}, 'unsafe_runtime', 'unsafe_runtime'],
+    ['invalid advice', { payload: { ...receipt, structured_output: null } }, 'invalid_advice', 'unsafe_runtime'],
+    ['provider quota', { diagnostics: 'quota exhausted', exit: 1 }, 'quota', 'quota'],
+  ] as const) {
+    await t.test(name, async (t) => {
+      const { adapter, budget, calls, reserveLocal } = setup(t, undefined, reply);
+      const complete: (CloudStop | undefined)[] = [];
+      const reserve = budget.reserve.bind(budget);
+      t.mock.method(budget, 'reserve', (...args: Parameters<RoutingBudget['reserve']>) => {
+        const reservation = reserve(...args);
+        if (reservation.reserved && args[1] !== 'local') {
+          const finish = reservation.finish;
+          t.mock.method(reservation, 'finish', (stop?: CloudStop) => {
+            complete.push(stop);
+            finish(stop);
+          });
+        }
+        return reservation;
+      });
+      const pendingDuringCleanup: boolean[] = [];
+      const remove = t.mock.method(fs, 'rm', async () => {
+        pendingDuringCleanup.push(budget.snapshot().cloudPending);
+        throw Object.assign(new Error('private filesystem diagnostics'), { code: 'EACCES' });
+      });
+      syncBuiltinESMExports();
+      t.after(() => {
+        remove.mock.restore();
+        syncBuiltinESMExports();
+      });
+
+      await assert.rejects(adapter.consult(request), { code, message: `Advisory rejected: ${code}.` });
+      const cwd = calls[0]?.[2];
+      assert.ok(cwd && existsSync(cwd));
+      assert.deepEqual(remove.mock.calls.map(({ arguments: args }) => args), [[cwd, { recursive: true, force: true }]]);
+      assert.deepEqual(pendingDuringCleanup, [true]);
+      assert.deepEqual(complete, [stop]);
+      assert.equal(budget.snapshot().cloudPending, false);
+      assert.equal(budget.snapshot().cloudStop, stop);
+      assert.equal(budget.snapshot().professor, 1);
+
+      const issueId = 'issue-2';
+      reserveLocal(issueId);
+      const other = { ...request, issueId, approval: { ...request.approval, issueId } };
+      assert.equal((await adapter.consult(other)).decision.reason, 'cloud_stopped');
+      assert.equal(calls.length, 1);
+    });
   }
 });
 
