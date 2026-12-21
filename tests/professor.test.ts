@@ -114,7 +114,7 @@ test('rejects malformed advice, extra fields, traversal, unauthorized files and 
     { ...advice, acceptanceCriteria: ['é'.repeat(351)] }]) {
     const { adapter, budget, calls } = setup(t, undefined, { payload: { ...receipt, structured_output: payload } });
     await assert.rejects(adapter.consult(request), { code: 'invalid_advice' });
-    assert.equal((await adapter.consult(request)).decision.reason, 'advisory_budget_exhausted');
+    assert.equal((await adapter.consult(request)).decision.reason, 'cloud_stopped');
     assert.equal(budget.snapshot().professor, 1);
     assert.equal(calls.length, 1);
   }

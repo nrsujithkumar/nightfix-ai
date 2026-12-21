@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { constants } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { lstat, open, opendir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -71,7 +72,7 @@ function changed(before: Snapshot, after: Snapshot): string[] {
     });
 }
 
-async function snapshot(scope: RepairScope, signal: AbortSignal, baseline?: Snapshot): Promise<Snapshot> {
+async function snapshot(scope: RepairScope, signal: AbortSignal, baseline?: Snapshot, originals?: Map<string, Buffer>): Promise<Snapshot> {
   const root = scope.workspacePath;
   const entries = new Map<string, Entry>();
   let bytes = 0;
@@ -107,6 +108,7 @@ async function snapshot(scope: RepairScope, signal: AbortSignal, baseline?: Snap
           if (offset !== entry.size) throw new VerificationError('snapshot_failed');
           bytes += offset;
           const content = data.subarray(0, offset);
+          if (originals && scope.editableFiles.includes(path)) originals.set(path, content);
           if (path === '.git/HEAD' && offset <= 1_024) headRef = /^ref: (refs\/[^\r\n]+)\r?\n?$/.exec(content.toString())?.[1];
           entries.set(path, { kind: 'file', mode: entry.mode, digest: createHash('sha256').update(content).digest('hex') });
         } finally {
@@ -159,7 +161,47 @@ async function snapshot(scope: RepairScope, signal: AbortSignal, baseline?: Snap
   }
 }
 
-export async function prepareVerification(scope: RepairScope, signal: AbortSignal) {
+function completeTestFailure(execution: TestExecution): boolean {
+  const { exitCode, signal, docker } = execution;
+  return signal === null && exitCode !== null && Number.isSafeInteger(exitCode) && exitCode > 0
+    // The legacy host runner contract recognizes exit 1 as a completed regression failure.
+    // Do not treat other exits (for example a timeout wrapper's 124) as classified failures.
+    && (docker ? docker.outcome === 'tests_failed' && docker.containerExitCode === exitCode
+      && (docker.results?.failed ?? 0) > 0 && docker.cleanup.container === 'removed' && docker.cleanup.staging === 'removed' : exitCode === 1);
+}
+
+async function restoreFile(fullPath: string, expected: Entry, bytes: Buffer, signal: AbortSignal) {
+  const entry = await lstat(fullPath);
+  if (!entry.isFile() || entry.nlink !== 1 || entry.mode !== expected.mode || entry.size > MAX_FILE
+      || await realpath(fullPath) !== fullPath) throw new VerificationError('unsafe_path');
+  const file = await open(fullPath, constants.O_RDWR | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const opened = await file.stat();
+    if (!opened.isFile() || opened.nlink !== 1 || opened.ino !== entry.ino || opened.dev !== entry.dev
+        || opened.mode !== entry.mode || opened.size !== entry.size) throw new VerificationError('unsafe_path');
+    const current = Buffer.alloc(opened.size + 1);
+    let offset = 0;
+    while (offset < current.length) {
+      const { bytesRead } = await file.read(current, offset, current.length - offset, offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    if (offset !== opened.size || createHash('sha256').update(current.subarray(0, offset)).digest('hex') !== expected.digest) {
+      throw new VerificationError('verification_changed_workspace');
+    }
+    for (let written = 0; written < bytes.length;) {
+      signal.throwIfAborted();
+      const { bytesWritten } = await file.write(bytes, written, bytes.length - written, written);
+      if (!bytesWritten) throw new VerificationError('snapshot_failed');
+      written += bytesWritten;
+    }
+    await file.truncate(bytes.length);
+  } finally {
+    await file.close();
+  }
+}
+
+export async function prepareVerification(scope: RepairScope, signal: AbortSignal, captureForRetry = false) {
   if (!validScope(scope) || (scope.expectedBaseline !== undefined && !commitId.test(scope.expectedBaseline))) {
     throw new VerificationError('invalid_scope');
   }
@@ -169,7 +211,8 @@ export async function prepareVerification(scope: RepairScope, signal: AbortSigna
   } catch {
     throw new VerificationError('invalid_scope');
   }
-  const baseline = await snapshot(scope, signal);
+  const originals = captureForRetry ? new Map<string, Buffer>() : undefined;
+  const baseline = await snapshot(scope, signal, undefined, originals);
   if (scope.expectedBaseline !== undefined && baseline.head !== scope.expectedBaseline) throw new VerificationError('baseline_mismatch');
   if (![...scope.editableFiles, ...scope.testFiles].every((path) => baseline.entries.get(path)?.kind === 'file')) {
     throw new VerificationError('invalid_scope');
@@ -190,8 +233,11 @@ export async function prepareVerification(scope: RepairScope, signal: AbortSigna
   }
 
   let verified: Snapshot | undefined;
+  let failed: { snapshot: Snapshot; files: string[] } | undefined;
   async function verify(plannedFiles: readonly string[], runTests: TestRunner, onTest: (result: TestExecution) => void,
     verifySignal: AbortSignal, onCandidate?: (files: string[]) => void) {
+    verified = undefined;
+    failed = undefined;
     const repaired = await snapshot(scope, verifySignal, baseline);
     const changedFiles = inspect(repaired);
     if (changedFiles.some((path) => !plannedFiles.includes(path))) throw new VerificationError('unauthorized_changes');
@@ -210,18 +256,44 @@ export async function prepareVerification(scope: RepairScope, signal: AbortSigna
     if (!execution || (execution.docker && !['passed', 'tests_failed'].includes(execution.docker.outcome))) {
       throw new VerificationError('test_execution_failed');
     }
-    if (execution.docker?.outcome === 'tests_failed' || execution.exitCode !== 0 || execution.signal !== null) throw new VerificationError('tests_failed');
+    if (execution.docker?.outcome === 'tests_failed' || execution.exitCode !== 0 || execution.signal !== null) {
+      if (completeTestFailure(execution)) failed = { snapshot: checked, files: changedFiles };
+      throw new VerificationError('tests_failed');
+    }
     verified = checked;
     return { changedFiles, head: checked.head, testExitCode: execution.exitCode };
   }
 
+  async function assertBaseline(signal: AbortSignal) {
+    const current = await snapshot(scope, signal, baseline);
+    if (current.head !== baseline.head) throw new VerificationError('head_changed');
+    if (changed(baseline, current).length) throw new VerificationError('workspace_changed_before_repair');
+  }
+
+  async function assertFailedCandidate(signal: AbortSignal) {
+    if (!failed || changed(failed.snapshot, await snapshot(scope, signal, baseline)).length) {
+      throw new VerificationError('verification_changed_workspace');
+    }
+    return failed;
+  }
+
   return {
     baselineCommit: baseline.head,
-    async assertBaseline(repairSignal: AbortSignal) {
-      const current = await snapshot(scope, repairSignal, baseline);
-      if (current.head !== baseline.head) throw new VerificationError('head_changed');
-      if (changed(baseline, current).length) throw new VerificationError('workspace_changed_before_repair');
+    failedFiles: () => failed && [...failed.files],
+    async assertFailedCandidate(signal: AbortSignal) { await assertFailedCandidate(signal); },
+    async reconcileFailedCandidate(signal: AbortSignal) {
+      const candidate = await assertFailedCandidate(signal);
+      failed = undefined; // A rollback that stops midway is not itself retryable.
+      for (const path of candidate.files) {
+        signal.throwIfAborted();
+        const original = originals?.get(path);
+        const expected = candidate.snapshot.entries.get(path);
+        if (!original || !expected) throw new VerificationError('snapshot_failed');
+        await restoreFile(join(scope.workspacePath, path), expected, original, signal);
+      }
+      await assertBaseline(signal);
     },
+    assertBaseline,
     async assertVerified(signal: AbortSignal) {
       if (!verified || changed(verified, await snapshot(scope, signal, baseline)).length) {
         throw new VerificationError('verification_changed_workspace');

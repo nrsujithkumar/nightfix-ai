@@ -28,10 +28,14 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 type DataError = 'invalid_evidence' | 'invalid_advice';
 const secret = /-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:gh[pousr]_[a-z\d_]{12,}|github_pat_[a-z\d_]{12,}|sk-[a-z\d_-]{12,}|AKIA[A-Z\d]{16})\b|\bbearer[ \t]+[a-z\d._~+/=-]{8,}|\b(?:[\w-]*(?:password|passwd|secret|token|api[_-]?key|authorization)[\w-]*)['"]?\s*[:=]\s*['"]?[^\s'",;}]{4,}|:\/\/[^\s/@:]+:[^\s/@]+@/i;
 
+export function rejectSuspectedSecrets(value: string): void {
+  if (secret.test(value)) throw new AdvisoryError('suspected_secret_exposure');
+}
+
 function text(value: unknown, maxBytes: number, code: DataError): string {
   if (typeof value !== 'string' || Buffer.byteLength(value) > maxBytes
       || /[^\P{C}\t\r\n]|[\u2028\u2029]/u.test(value)) throw new AdvisoryError(code);
-  if (secret.test(value)) throw new AdvisoryError('suspected_secret_exposure');
+  rejectSuspectedSecrets(value);
   const sanitized = value.replace(/\r\n?/g, '\n').trim();
   if (!sanitized) throw new AdvisoryError(code);
   return sanitized;

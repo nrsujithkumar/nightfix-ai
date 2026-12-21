@@ -175,7 +175,7 @@ export async function createSonarWorkflow(options: SonarWorkflowOptions, boundar
       await baseline.assertBaseline(runSignal);
       const workflow = createNightFixWorkflow({
         scope: { ...scope, editableFiles: [finding.file], expectedBaseline: revision }, tirion, budget, onCheckpoint,
-        verificationSuiteId,
+        verificationSuiteId, advisory: options.advisory,
         async runTests(workspace, testSignal, hashes) {
           if (hasSuppression.test(await readFile(sourcePath, 'utf8'))) {
             budget.recordSafetyStop(finding.issueId, 'unsafe_diff');
