@@ -10,7 +10,7 @@ import { createRoutedRepair } from './routed-repair.js';
 import { createTirionAdapter, TirionError, type TirionAdapterOptions } from './tirion.js';
 import { modelRoutes, RoutingBudget } from '../model-routing.js';
 import type { AttemptIdentity, DispatchState, NightFixCheckpoint, RepairHandoff,
-  RepairPlan, RepairTask, RepairTaskPolicy } from './omega-task.js';
+  RepairPlan, RepairTask, RepairTaskPolicy, SonarFindingEvidence } from './omega-task.js';
 export type { NightFixCheckpoint, RepairPlan, RepairTask } from './omega-task.js';
 import {
   prepareVerification, VerificationError, type RepairScope, type TestExecution, type TestRunner, type VerificationFailure,
@@ -22,15 +22,15 @@ export interface NightFixIssue {
   readonly attemptId?: string;
 }
 
-type Role = 'input' | 'planner' | 'repair' | 'verifier' | 'result';
+type Role = 'input' | 'planner' | 'repair' | 'verifier' | 'rescan' | 'result';
 const roles: Readonly<Partial<Record<string, Role>>> = {
-  input: 'input', planner: 'planner', validate: 'planner', repair: 'repair', verifier: 'verifier', final: 'result',
+  input: 'input', planner: 'planner', validate: 'planner', repair: 'repair', verifier: 'verifier', rescan: 'rescan', final: 'result',
 };
 type WorkflowEvent = AttemptIdentity & Pick<AgentWorkflowStreamEvent, 'kind' | 'timestamp' | 'workflowId' | 'workflowRunId' | 'traceId' | 'nodeId' | 'superstep'> & { role?: Role };
 type RunSummary = Pick<AgentWorkflowRunOutput, 'id' | 'workflowId' | 'traceId' | 'status' | 'startedAt' | 'endedAt'> & { durationMs: number };
 type StepSummary = Pick<AgentWorkflowRunOutput['steps'][number], 'nodeId' | 'kind' | 'status' | 'superstep' | 'startedAt' | 'endedAt' | 'runtimeRunId' | 'runtimeTraceId'> & { role?: Role; durationMs: number };
 type FailureCode = VerificationFailure | TirionError['code'] | 'invalid_issue' | 'invalid_attempt_id' | 'workspace_busy' | 'invalid_plan'
-  | 'duplicate_attempt' | 'repair_not_dispatched' | 'repair_failed' | 'planner_failed' | 'verifier_failed' | 'workflow_failed' | 'checkpoint_failed';
+  | 'duplicate_attempt' | 'repair_not_dispatched' | 'repair_failed' | 'planner_failed' | 'verifier_failed' | 'workflow_failed' | 'checkpoint_failed' | 'post_verification_failed';
 
 const rejected = new Set<FailureCode>([
   'invalid_issue', 'invalid_attempt_id', 'invalid_plan', 'duplicate_attempt', 'repair_not_dispatched', 'invalid_scope',
@@ -61,6 +61,12 @@ export interface NightFixWorkflowOptions {
   readonly runTests: TestRunner;
   readonly verificationSuiteId?: string;
   readonly budget?: RoutingBudget;
+  /** Optional trusted Phase 5A hook. Serialized task data contains only the finding, never the hook. */
+  readonly sonar?: {
+    readonly finding: SonarFindingEvidence;
+    readonly onCandidate?: (files: string[]) => void;
+    readonly rescan: (signal: AbortSignal) => Promise<void>;
+  };
   /** Trusted private sink. Never wire this hook to public logs. */
   readonly onCheckpoint?: (record: NightFixCheckpoint) => void | Promise<void>;
 }
@@ -99,7 +105,7 @@ function parsePlan(raw: unknown, editableFiles: readonly string[]): RepairPlan |
 }
 
 export function createNightFixWorkflow(options: NightFixWorkflowOptions, boundaries: WorkflowBoundaries = {}) {
-  const { runTests, onCheckpoint, verificationSuiteId = 'host-tests' } = options;
+  const { runTests, onCheckpoint, sonar, verificationSuiteId = 'host-tests' } = options;
   if (!identifier.test(verificationSuiteId)) throw new TypeError('Invalid verification suite ID.');
   const attempted = new Set<string>();
   const scope = { ...options.scope, editableFiles: [...options.scope.editableFiles], testFiles: [...options.scope.testFiles] };
@@ -159,6 +165,7 @@ export function createNightFixWorkflow(options: NightFixWorkflowOptions, boundar
         version: 1, ...identity,
         target: { repository: scope.workspacePath, baselineCommit: verification.baselineCommit },
         authorizedSourceFiles: [...scope.editableFiles],
+        ...(sonar ? { sonar: sonar.finding } : {}),
         verification: { suiteId: verificationSuiteId, protectedTestFiles: [...scope.testFiles], requiredExitCode: 0 },
         routing: { ...route, budgetBefore: { ...budgetBefore, issues: issues.map((entry) => ({ ...entry })) } },
       };
@@ -207,8 +214,19 @@ export function createNightFixWorkflow(options: NightFixWorkflowOptions, boundar
         inputSchema: { type: 'object', properties: { receipt: { type: 'object' } }, required: ['receipt'], additionalProperties: false },
         execute: async ({ receipt }) => {
           if (!validatedTask || !evidence.repair || !isDeepStrictEqual(receipt, evidence.repair)) return fail('verifier_failed');
-          verdict = await (pending = verification.verify(validatedTask.plan.files, runTests, (result) => { evidence.tests = result; }, runSignal))
+          verdict = await (pending = verification.verify(validatedTask.plan.files, runTests, (result) => { evidence.tests = result; }, runSignal, sonar?.onCandidate))
             .catch(recordVerificationFailure);
+          return verdict;
+        },
+      });
+      const rescan = sonar && tool({
+        name: 'sonar_rescan', description: 'Require a fresh analysis after independent verification.',
+        inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+        execute: async () => {
+          if (!verdict) return fail('verifier_failed');
+          await (pending = verification.assertVerified(runSignal)).catch(recordVerificationFailure);
+          await (pending = sonar.rescan(runSignal)).catch(() => fail('post_verification_failed'));
+          await (pending = verification.assertVerified(runSignal)).catch(recordVerificationFailure);
           return verdict;
         },
       });
@@ -218,16 +236,18 @@ export function createNightFixWorkflow(options: NightFixWorkflowOptions, boundar
           toolStep('validate', validate.name, { arguments: { raw: '{{nodes.planner.content}}' } }),
           toolStep('repair', repair.name, { arguments: { task: '{{nodes.validate.content}}' } }),
           toolStep('verifier', verifier.name, { arguments: { receipt: '{{nodes.repair.content}}' } }),
-          outputStep('final', { inputFrom: 'nodes.verifier.content' })],
+          ...(rescan ? [toolStep('rescan', rescan.name, { arguments: {} })] : []),
+          outputStep('final', { inputFrom: rescan ? 'nodes.rescan.content' : 'nodes.verifier.content' })],
       }).workflow;
       const tools = new ToolRegistry();
       for (const definition of [validate, repair, verifier]) tools.register(definition);
+      if (rescan) tools.register(rescan);
       const runtime = new OmegaRuntime({
         tools, providers: new ProviderRegistry().register(planner), autoTracing: false, contextCapture: 'off',
         maxTurns: 1, onTurnLimit: 'error', modelRetry: false, journal: false,
       });
       const runner = new AgentWorkflowRunner({
-        runtime, journal: false, maxSupersteps: 6, maxConcurrency: 1, durability: 'sync',
+        runtime, journal: false, maxSupersteps: rescan ? 7 : 6, maxConcurrency: 1, durability: 'sync',
         onCheckpoint: onCheckpoint && (async (omega, context) => {
           try {
             await onCheckpoint(structuredClone({ version: 1, identity, policy, run: context, omega,
@@ -249,12 +269,16 @@ export function createNightFixWorkflow(options: NightFixWorkflowOptions, boundar
       evidence.steps = result.steps.map(({ nodeId, kind, status, superstep, startedAt, endedAt, runtimeRunId, runtimeTraceId }) =>
         ({ nodeId, kind, status, superstep, startedAt, endedAt, runtimeRunId, runtimeTraceId,
           role: roles[nodeId], durationMs: durationMs(startedAt, endedAt) }));
-      if (runSignal.aborted) return terminal('cancelled');
+      if (runSignal.aborted) {
+        await pending?.catch(() => undefined);
+        return terminal('cancelled');
+      }
       if (status === 'succeeded' && verdict) return { ...evidence, ...verdict, status: 'verified' };
       const failed = result.steps.find((step) => step.status === 'failed')?.nodeId;
       const fallback = failed === 'planner' ? 'planner_failed' : failed === 'validate' ? 'invalid_plan' : 'workflow_failed';
       return terminal(reason === 'workflow_failed' ? fallback : reason);
     } catch {
+      if (runSignal.aborted) await pending?.catch(() => undefined);
       return terminal(runSignal.aborted ? 'cancelled' : reason);
     } finally {
       // A cancelled Omega step can settle before its host operation has stopped.

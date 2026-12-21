@@ -116,6 +116,50 @@ npm.cmd run smoke:omega -- "$tirionExe" "$gitExe" 'E:\Hackthon' 'E:\Hackthon\nig
 
 The smoke command can edit only `cart.json` for acceptance. It runs a bounded Node test suite from **outside** the disposable checkout; the checkout contributes only JSON data, not executable code. Exit `0` means independently verified, `1` means a rejected or failed run, `2` means invalid invocation, and `130` means cancellation (Ctrl+C). The smoke can make local model requests and leave partial edits. Do not run it in Tirion, reuse the fixture after an unsuccessful run without resetting it, or point it at your NightFix checkout.
 
+## Phase 5A: SonarQube-backed repair
+
+Phase 5A adds an opt-in local workflow without changing the default CLI or the data-only `smoke:omega`. A trusted scanner submits a baseline; NightFix reads and validates the actual MQR issue, then hands one eligible source file to the existing Qwen → restricted Tirion → independent verifier workflow. The new Omega `rescan` node runs only after the verifier passes. Acceptance requires a different successful CE task and analysis, the exact old issue marked `FIXED` by analysis, no unresolved replacement of that rule in the file, and an `OK` quality gate for that analysis. A missing issue, a scanner exit of zero, and a green gate are each insufficient. NightFix does not transition issues or change server configuration. Sol, Astra, scheduling, and Git publishing are not used.
+
+### API and credential boundaries
+
+All Web API calls are `GET` against the configured loopback origin. See the installed `/web_api`, the [official API reference](https://api-docs.sonarsource.com/content/server/openapi-spec-v1/apiissues/api_issues_search), and [token guidance](https://docs.sonarsource.com/sonarqube-server/user-guide/managing-tokens).
+
+| Endpoint | Purpose |
+| --- | --- |
+| `/api/system/status` | Anonymous server readiness and version. |
+| `/api/issues/search?components=<project>&p=<page>&ps=100` | Discover open/confirmed MAIN reliability issues; after rescan, look up the original `issues=<id>` and search for unresolved replacements by `rules=<rule>`. |
+| `/api/ce/component?component=<project>` | Read the queue and current CE task. Match the exact task ID from the scanner receipt. This Browse endpoint avoids the Execute Analysis permission required by `/api/ce/task`. |
+| `/api/project_analyses/search?project=<project>&p=1&ps=1` | Confirm the analysis is still current by ID, SCM revision and per-scan build marker, before and after issue checks. |
+| `/api/qualitygates/project_status?analysisId=<id>` | Read the gate for the CE-confirmed analysis, not the project’s unqualified current gate. |
+
+Create **two** credentials: a **User** token from a dedicated account with only **Browse** on `nightfix-target` for the Web API; and a **Project Analysis** token scoped to `nightfix-target` for `SONAR_TOKEN` in the scanner process. Anonymous project issue discovery returned HTTP 401 on the local installation. Do not give the Browse account Administer or Execute Analysis. Keep the credentials out of the checkout, arguments, ambient environment, scripts, and prompts. The smoke command prompts for them without echo after npm has started; paste each token at its prompt, not into a PowerShell command. Clear the clipboard if used. The library accepts tokens in memory; if loading from a secret manager or environment, clear the original environment variables before starting the workflow. Tokens/diagnostic payloads and raw subprocess output are omitted from receipts.
+
+### Standalone Windows PowerShell 5.1 smoke
+
+Do not run this inside Tirion. Start local SonarQube and Ollama, provision the trusted Tirion `ollama` profile for `qwen3.5:9b`, and install the pinned `@sonar/scan@5.1.0` globally from a trusted registry if not already installed. Start Docker Desktop in Linux-container mode (WSL 2) with the pinned image already present. Run from NightFix AI with dependencies installed and the committed seeded fixture in `E:\Hackthon\nightfix_sonar_demo`, not a copy of NightFix. Trust the resolved executables before running this command.
+
+```powershell
+Set-Location -LiteralPath 'E:\Hackthon\night_fix_ai'
+$tirionExe = (Get-Command tirion.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$gitExe = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$dockerExe = (Get-Command docker.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+$scanner = Join-Path ((npm.cmd root -g).Trim()) '@sonar\scan'
+$image = 'node@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202'
+npm.cmd run smoke:sonar -- "$tirionExe" "$gitExe" "$scanner" "$dockerExe" "$image" --isolated-disposable
+```
+
+The Sonar smoke gives the Tirion repair step **300 seconds** by default. Set `$env:NIGHTFIX_REPAIR_TIMEOUT_SECONDS = '300'` before the command to pin it explicitly, or use another whole number from `1` to `600`. Invalid values fail before any preflight or token prompt. The same value sets Tirion’s `--timeout` and NightFix’s host deadline. A host timeout is reported as `omega.reason: "timeout"` under the existing Sonar `omega_failed` result; an early exit `143` alone does not establish a timeout because Tirion also uses it for termination. The ordinary repair adapter still defaults to 120 seconds, and the smoke still allows 12 model requests and 1 MiB of combined output.
+
+The smoke sets `OLLAMA_NUM_CTX=32768` **only in the Tirion repair child**. The installed Tirion exposes this as the environment override for `provider_profiles.ollama.num_ctx` on the native Ollama API. No Ollama server setting or Tirion User setting is required, and the Omega planner is unaffected. To inspect the configured value without running a repair, set `OLLAMA_NUM_CTX` to `32768` in a temporary PowerShell session and run `tirion config show provider_profiles.ollama.num_ctx`. This checks configuration, not actual GPU placement or repair duration.
+
+Paste the Browse User token and then the distinct Project Analysis token at the two hidden prompts. The verifier uses a private `desktop-linux` context pinned to the local Docker Desktop Linux named pipe; it does not read the operator's Docker configuration or inherit Docker endpoint/credential overrides. It checks the engine and local digest before dispatch, then binds only a freshly staged, SHA-256-checked copy of `src/checkout.mjs` and `tests/checkout.test.mjs`. The fixture test bytes are pinned (including line endings), and no additional entries are allowed in those two directories. The container runs the fixed `node --test tests/checkout.test.mjs` command with no network, a read-only root and bind, non-root identity, dropped capabilities and resource limits. Acceptance requires all three named cases, consistent TAP totals and a matching successful container exit, plus successful cleanup. The existing workspace, test, Git HEAD and index checks still apply. There is no host-test fallback.
+
+The verifier explicitly removes only its own container and records cleanup. It writes private `recovery.json` before container creation; if removal cannot be confirmed, it fails closed and retains the scratch directory and recovery identity. After an interrupted run, inspect the unique name and `io.nightfix.verification` label on the local Desktop engine before removing that attempt and its scratch directory. Automatic restart recovery is not implemented. Docker isolation reduces exposure; it is not absolute, and the suite does not establish that arbitrary code is trustworthy. Use a trusted Docker Desktop installation and image, and keep the disposable fixture and scratch area free of concurrent writers.
+
+The smoke command pins the exact authorized workspace, local origin, project, source allowlist and protected test file. Analysis uses fixed `src`/`tests` roots and isolated scanner scratch; Phase 5A rejects a checkout-level `sonar-project.properties`. The Windows npm shim is bypassed: the current Node executable launches the installed, version-checked scanner entry without a shell. A loopback relay pins the scanner protocol to the local Sonar server and refuses redirects and external provisioning URLs. This is not an OS egress sandbox for a compromised scanner, JRE or server plugin. Use trusted tools/server, no concurrent writes or analyses on the project, and an OS supervisor if process-tree confinement is needed. For scanner execution on Windows, NightFix can terminate only the directly launched scanner process. Snapshot and freshness checks are not atomic with respect to other processes or manual Sonar changes. The fixture and server are deliberately disposable and should have no secrets or custom executable analyzers. An existing or added `NOSONAR` marker blocks repair.
+
+The JSON receipt contains the terminal result and any IDs, timings, local route, changed files and verification evidence that were obtained. Exit `0` is verified, `1` rejected/failed, `2` invalid arguments, and `130` cancelled. A failed run can leave partial edits and submitted analyses; inspect or reset the fixture manually. No candidate is committed or pushed.
+
 ## Continuous integration
 
 On pushes to `main`, GitHub Actions checks types, runs the unit tests with coverage, and builds with Node.js 24 on Ubuntu. The build job passes `coverage/lcov.info` to the SonarQube job, which uses GitHub OIDC for authentication and waits for the SonarQube Cloud quality gate. The SonarQube Cloud project must be set up for CI-based secretless analysis; no SonarQube token needs to be stored in GitHub.

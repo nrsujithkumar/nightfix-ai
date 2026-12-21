@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { join, sep } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { test, type TestContext } from 'node:test';
-import { createTirionAdapter, parseTirionResult, TirionError, type TirionRunner } from '../src/integrations/tirion.js';
+import { sonarSmokeRepairOptions } from '../scripts/sonar-smoke-config.js';
+import { createTirionAdapter, parseTirionResult, runTirionProcess, spawnTirion, TirionError, type TirionRunner } from '../src/integrations/tirion.js';
 import { createLogger } from '../src/logging/logger.js';
 
 const validResult = {
@@ -213,6 +214,45 @@ test('enforces host timeout even if the process never closes', async (t) => {
   assert.ok(child.stdin.destroyed && child.stdout.destroyed && child.stderr.destroyed);
 });
 
+test('Sonar smoke gives local repair 300 seconds without changing request limits', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { options, workspace, child, started, runner, calls } = setup(t);
+  const adapter = createTirionAdapter({ ...options, ...sonarSmokeRepairOptions(undefined) }, runner);
+  const failure = assert.rejects(adapter.repair({ workspacePath: workspace, prompt }), hasCode('timeout'));
+  await started;
+  const [, args, , context] = calls[0];
+  assert.equal(args[args.indexOf('--timeout') + 1], '300');
+  assert.equal(args[args.indexOf('--max-model-requests') + 1], '12');
+  assert.equal(context, 32_768);
+  t.mock.timers.tick(299_999);
+  assert.deepEqual(child.kills, []);
+  t.mock.timers.tick(1);
+  await failure;
+  assert.deepEqual(child.kills, ['SIGKILL']);
+});
+
+test('the Ollama context override reaches only the spawned process', async (t) => {
+  const { workspace } = setup(t);
+  const parentContext = process.env.OLLAMA_NUM_CTX;
+  const result = await runTirionProcess(
+    (exe, args, cwd) => spawnTirion(exe, args, cwd, 32_768),
+    process.execPath, ['-p', 'process.env.OLLAMA_NUM_CTX'], workspace,
+    { timeoutSeconds: 10, maxModelRequests: 1, maxOutputBytes: 4_096 }, '',
+  );
+  assert.equal(result.code, 0);
+  assert.equal(result.stdout.toString().trim(), '32768');
+  assert.equal(process.env.OLLAMA_NUM_CTX, parentContext);
+});
+
+test('validates the Sonar smoke timeout override as bounded decimal seconds', () => {
+  for (const [input, expected] of [['1', 1], [' 275 ', 275], ['600', 600]] as const) {
+    assert.equal(sonarSmokeRepairOptions(input).limits?.timeoutSeconds, expected);
+  }
+  for (const input of ['', ' ', '0', '-1', '601', '1.5', '0x10', '1e2', 'Infinity', 'NaN', '9007199254740993', '1 second']) {
+    assert.throws(() => sonarSmokeRepairOptions(input), hasCode('invalid_configuration'));
+  }
+});
+
 test('honors cancellation before spawn and during the process without exposing the reason', async (t) => {
   const { options, workspace, calls, child, started, runner, logFile } = setup(t);
   const adapter = createTirionAdapter(options, runner);
@@ -249,6 +289,8 @@ test('handles synchronous launch failures, process errors, nonzero exits, and si
     { code: 'process_error', finish: (child: MockChild) => child.emit('error', sensitiveError) },
     { code: 'process_error', finish: (child: MockChild) => child.stderr.emit('error', sensitiveError) },
     { code: 'process_exit', exitCode: 17, finish: (child: MockChild) => child.close(undefined, 17) },
+    // Tirion also uses 143 for termination unrelated to the deadline.
+    { code: 'process_exit', exitCode: 143, finish: (child: MockChild) => child.close(undefined, 143) },
     { code: 'process_exit', finish: (child: MockChild) => child.close(undefined, null, 'SIGTERM') },
   ] as const;
   for (const scenario of scenarios) {
@@ -266,6 +308,9 @@ test('rejects invalid operator limits and oversized or blank prompts before laun
   const { options, workspace, runner, calls } = setup(t);
   for (const limits of [{ timeoutSeconds: 601 }, { maxModelRequests: 0 }, { maxOutputBytes: 1.5 }]) {
     assert.throws(() => createTirionAdapter({ ...options, limits }, runner), hasCode('invalid_configuration'));
+  }
+  for (const ollamaContextTokens of [0, 1.5, Infinity, 100_000_001]) {
+    assert.throws(() => createTirionAdapter({ ...options, ollamaContextTokens }, runner), hasCode('invalid_configuration'));
   }
   const adapter = createTirionAdapter(options, runner);
   for (const input of ['  ', 'x'.repeat(65_537), 'é'.repeat(32_769)]) {

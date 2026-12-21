@@ -4,6 +4,7 @@ import { lstat, open, opendir, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { absolutePath } from './tirion.js';
+import type { DockerEvidence } from './docker-verifier.js';
 
 export interface RepairScope {
   readonly workspacePath: string;
@@ -17,10 +18,11 @@ export interface RepairScope {
 export interface TestExecution {
   readonly exitCode: number | null;
   readonly signal: NodeJS.Signals | null;
+  readonly docker?: DockerEvidence;
 }
 
-/** Trusted host boundary: run the real suite with a deadline and appropriate OS isolation. */
-export type TestRunner = (workspace: string, signal: AbortSignal) => Promise<TestExecution>;
+/** Trusted host boundary: run the real suite against the independently observed candidate. */
+export type TestRunner = (workspace: string, signal: AbortSignal, hashes?: Readonly<Record<string, string>>) => Promise<TestExecution>;
 
 export type VerificationFailure = 'invalid_scope' | 'snapshot_failed' | 'head_changed' | 'tests_changed'
   | 'unauthorized_changes' | 'no_repair_change' | 'verification_changed_workspace' | 'test_execution_failed' | 'tests_failed'
@@ -187,22 +189,29 @@ export async function prepareVerification(scope: RepairScope, signal: AbortSigna
     return changes;
   }
 
-  async function verify(plannedFiles: readonly string[], runTests: TestRunner, onTest: (result: TestExecution) => void, verifySignal: AbortSignal) {
+  let verified: Snapshot | undefined;
+  async function verify(plannedFiles: readonly string[], runTests: TestRunner, onTest: (result: TestExecution) => void,
+    verifySignal: AbortSignal, onCandidate?: (files: string[]) => void) {
     const repaired = await snapshot(scope, verifySignal, baseline);
     const changedFiles = inspect(repaired);
     if (changedFiles.some((path) => !plannedFiles.includes(path))) throw new VerificationError('unauthorized_changes');
+    onCandidate?.([...changedFiles]);
     let execution: TestExecution | undefined;
     try {
-      execution = await runTests(scope.workspacePath, verifySignal);
-      onTest({ exitCode: execution.exitCode, signal: execution.signal });
+      const hashes = Object.freeze(Object.fromEntries([...editable, ...tests].map((path) => [path, repaired.entries.get(path)!.digest!])));
+      execution = await runTests(scope.workspacePath, verifySignal, hashes);
+      onTest({ exitCode: execution.exitCode, signal: execution.signal, ...(execution.docker && { docker: execution.docker }) });
     } catch {
       verifySignal.throwIfAborted();
     }
     const checked = await snapshot(scope, verifySignal, baseline);
     inspect(checked);
     if (changed(repaired, checked).length) throw new VerificationError('verification_changed_workspace');
-    if (!execution) throw new VerificationError('test_execution_failed');
-    if (execution.exitCode !== 0 || execution.signal !== null) throw new VerificationError('tests_failed');
+    if (!execution || (execution.docker && !['passed', 'tests_failed'].includes(execution.docker.outcome))) {
+      throw new VerificationError('test_execution_failed');
+    }
+    if (execution.docker?.outcome === 'tests_failed' || execution.exitCode !== 0 || execution.signal !== null) throw new VerificationError('tests_failed');
+    verified = checked;
     return { changedFiles, head: checked.head, testExitCode: execution.exitCode };
   }
 
@@ -212,6 +221,11 @@ export async function prepareVerification(scope: RepairScope, signal: AbortSigna
       const current = await snapshot(scope, repairSignal, baseline);
       if (current.head !== baseline.head) throw new VerificationError('head_changed');
       if (changed(baseline, current).length) throw new VerificationError('workspace_changed_before_repair');
+    },
+    async assertVerified(signal: AbortSignal) {
+      if (!verified || changed(verified, await snapshot(scope, signal, baseline)).length) {
+        throw new VerificationError('verification_changed_workspace');
+      }
     },
     verify,
   };

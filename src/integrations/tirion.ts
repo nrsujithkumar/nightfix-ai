@@ -8,6 +8,7 @@ import { modelRoutes } from '../model-routing.js';
 
 const { provider, model } = modelRoutes.local;
 const repairTools = ['read_slice', 'list_dir', 'grep', 'glob', 'apply_patch'] as const;
+export const maxTirionTimeoutSeconds = 600;
 
 export interface TirionRepairRequest {
   readonly workspacePath: string;
@@ -28,6 +29,8 @@ export interface TirionAdapterOptions {
   /** Exact, canonical workspace directories, not parents that implicitly authorize descendants. */
   readonly authorizedWorkspaces: readonly string[];
   readonly limits?: Partial<TirionLimits>;
+  /** Native Ollama request context override, scoped to the Tirion child. */
+  readonly ollamaContextTokens?: number;
   readonly logger?: Logger;
 }
 
@@ -36,6 +39,7 @@ export type TirionRunner = (
   executable: string,
   args: readonly string[],
   cwd: string,
+  ollamaContextTokens?: number,
 ) => {
   readonly stdin: Writable;
   readonly stdout: Readable;
@@ -46,8 +50,13 @@ export type TirionRunner = (
   unref(): void;
 };
 
-export const spawnTirion: TirionRunner = (executable, args, cwd) => spawn(executable, args, {
+export const spawnTirion: TirionRunner = (executable, args, cwd, ollamaContextTokens) => spawn(executable, args, {
   cwd,
+  env: ollamaContextTokens === undefined ? undefined : {
+    // Windows environment keys are case-insensitive; keep only the canonical spelling.
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => key.toUpperCase() !== 'OLLAMA_NUM_CTX')),
+    OLLAMA_NUM_CTX: String(ollamaContextTokens),
+  },
   shell: false,
   stdio: ['pipe', 'pipe', 'pipe'],
   windowsHide: true,
@@ -330,10 +339,12 @@ export function createTirionAdapter(options: TirionAdapterOptions, runner: Tirio
     throw new TirionError('invalid_configuration');
   }
   const limits: TirionLimits = {
-    timeoutSeconds: bounded(options.limits?.timeoutSeconds ?? 120, 600),
+    timeoutSeconds: bounded(options.limits?.timeoutSeconds ?? 120, maxTirionTimeoutSeconds),
     maxModelRequests: bounded(options.limits?.maxModelRequests ?? 12, 50),
     maxOutputBytes: bounded(options.limits?.maxOutputBytes ?? 1024 * 1024, 8 * 1024 * 1024),
   };
+  const context = options.ollamaContextTokens === undefined ? undefined : bounded(options.ollamaContextTokens, 100_000_000);
+  const run: TirionRunner = context === undefined ? runner : (exe, args, cwd) => runner(exe, args, cwd, context);
   const logger = options.logger ?? createLogger('tirion');
 
   return {
@@ -347,8 +358,9 @@ export function createTirionAdapter(options: TirionAdapterOptions, runner: Tirio
         logger.info(`Starting repair: provider=${provider} model=${model} timeoutSeconds=${limits.timeoutSeconds} maxModelRequests=${limits.maxModelRequests} maxOutputBytes=${limits.maxOutputBytes}`);
         // A fixed prefix prevents the supplied text from becoming a Tirion slash, bang or @file command.
         const input = `Repair the approved workspace. Report changes for independent verification.\n\n${prompt}`;
-        const processResult = await runTirionProcess(runner, executable, buildArgs(workspace, limits), workspace, limits, input, signal);
+        const processResult = await runTirionProcess(run, executable, buildArgs(workspace, limits), workspace, limits, input, signal);
         if (processResult.code !== 0 || processResult.signal !== null) {
+          // Exit 143 also covers SIGTERM and updates; only the host deadline proves a timeout.
           throw new TirionError('process_exit', processResult.code ?? undefined);
         }
         const result = parseTirionResult(decodeTirionOutput(processResult.stdout));
