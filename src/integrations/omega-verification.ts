@@ -57,6 +57,29 @@ function validScope(scope: RepairScope): boolean {
 
 type Entry = { readonly kind: 'file' | 'directory'; readonly mode: number; readonly digest?: string };
 type Snapshot = { readonly head: string; readonly headRef?: string; readonly entries: ReadonlyMap<string, Entry> };
+export type ScannerProbe = { readonly path: string; readonly mode: number; readonly digest: string };
+// Version 1 records written before digest capture only ever approved ASCII 'a'.
+export type RecordedScannerProbe = Omit<ScannerProbe, 'digest'> & { readonly digest?: string };
+export const maxScannerProbes = 4;
+const probeDigestA = createHash('sha256').update('a').digest('hex');
+const probeDigestB = createHash('sha256').update('b').digest('hex');
+
+export function isScannerProbeDigest(digest: unknown): digest is string {
+  return digest === probeDigestA || digest === probeDigestB;
+}
+
+export function isScannerProbePath(path: string): boolean {
+  return path.length === 48 && /^\.git\/\.probe-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(path);
+}
+export type WorkspaceManifest = { readonly head: string; readonly headRef?: string; readonly entries: readonly (readonly [string, Entry])[] };
+
+function manifest({ head, headRef, entries }: Snapshot): WorkspaceManifest {
+  return { head, headRef, entries: [...entries].sort(([a], [b]) => a === b ? 0 : a < b ? -1 : 1) };
+}
+
+function fingerprint(value: Snapshot): string {
+  return createHash('sha256').update(JSON.stringify(manifest(value))).digest('hex');
+}
 
 function identical(left: Entry | undefined, right: Entry | undefined): boolean {
   return left?.kind === right?.kind && left?.mode === right?.mode && left?.digest === right?.digest;
@@ -72,7 +95,26 @@ function changed(before: Snapshot, after: Snapshot): string[] {
     });
 }
 
-async function snapshot(scope: RepairScope, signal: AbortSignal, baseline?: Snapshot, originals?: Map<string, Buffer>): Promise<Snapshot> {
+function reconcileScannerProbes(entries: Map<string, Entry>, baseline: Snapshot, approved: readonly RecordedScannerProbe[], additions?: ScannerProbe[]) {
+  // JGit can leave its one-byte file-store probe after writing either 'a' or 'b'.
+  const isProbe = (path: string, entry: Entry | undefined): entry is Entry & { digest: string } =>
+    !baseline.entries.has(path) && isScannerProbePath(path) && entry?.kind === 'file' && isScannerProbeDigest(entry.digest);
+  for (const { path, mode, digest = probeDigestA } of approved) {
+    const entry = entries.get(path);
+    if (!isProbe(path, entry) || entry.mode !== mode || entry.digest !== digest) throw new VerificationError('unauthorized_changes');
+    entries.delete(path);
+  }
+  if (!additions) return;
+  for (const [path, entry] of entries) {
+    if (!isProbe(path, entry)) continue;
+    if (additions.length >= maxScannerProbes) throw new VerificationError('unauthorized_changes');
+    additions.push({ path, mode: entry.mode, digest: entry.digest });
+    entries.delete(path);
+  }
+}
+
+async function snapshot(scope: RepairScope, signal: AbortSignal, baseline?: Snapshot, originals?: Map<string, Buffer>,
+  probes: readonly RecordedScannerProbe[] = [], additions?: ScannerProbe[]): Promise<Snapshot> {
   const root = scope.workspacePath;
   const entries = new Map<string, Entry>();
   let bytes = 0;
@@ -125,6 +167,7 @@ async function snapshot(scope: RepairScope, signal: AbortSignal, baseline?: Snap
     if (await realpath(root) !== root || !(await lstat(root)).isDirectory()) throw new VerificationError('invalid_scope');
     await visit(root, '');
     if (baseline) {
+      reconcileScannerProbes(entries, baseline, probes, additions);
       // Do not invoke Git on metadata (including config and object database) changed by the repair.
       const gitChanges = changed(baseline, { head: baseline.head, entries })
         .filter((path) => path === '.git' || path.startsWith('.git/'));
@@ -201,7 +244,8 @@ async function restoreFile(fullPath: string, expected: Entry, bytes: Buffer, sig
   }
 }
 
-export async function prepareVerification(scope: RepairScope, signal: AbortSignal, captureForRetry = false) {
+export async function prepareVerification(scope: RepairScope, signal: AbortSignal, captureForRetry = false, saved?: WorkspaceManifest,
+  approvedScannerProbes: () => readonly RecordedScannerProbe[] = () => []) {
   if (!validScope(scope) || (scope.expectedBaseline !== undefined && !commitId.test(scope.expectedBaseline))) {
     throw new VerificationError('invalid_scope');
   }
@@ -212,7 +256,13 @@ export async function prepareVerification(scope: RepairScope, signal: AbortSigna
     throw new VerificationError('invalid_scope');
   }
   const originals = captureForRetry ? new Map<string, Buffer>() : undefined;
-  const baseline = await snapshot(scope, signal, undefined, originals);
+  const baseline = saved ? { ...saved, entries: new Map(saved.entries) } : await snapshot(scope, signal, undefined, originals);
+  const readWorkspace = (signal: AbortSignal, copies?: Map<string, Buffer>, additions?: ScannerProbe[]) =>
+    snapshot(scope, signal, baseline, copies, approvedScannerProbes(), additions);
+  if (saved && originals) {
+    const current = await readWorkspace(signal, originals);
+    if (changed(baseline, current).length) originals.clear();
+  }
   if (scope.expectedBaseline !== undefined && baseline.head !== scope.expectedBaseline) throw new VerificationError('baseline_mismatch');
   if (![...scope.editableFiles, ...scope.testFiles].every((path) => baseline.entries.get(path)?.kind === 'file')) {
     throw new VerificationError('invalid_scope');
@@ -238,7 +288,7 @@ export async function prepareVerification(scope: RepairScope, signal: AbortSigna
     verifySignal: AbortSignal, onCandidate?: (files: string[]) => void) {
     verified = undefined;
     failed = undefined;
-    const repaired = await snapshot(scope, verifySignal, baseline);
+    const repaired = await readWorkspace(verifySignal);
     const changedFiles = inspect(repaired);
     if (changedFiles.some((path) => !plannedFiles.includes(path))) throw new VerificationError('unauthorized_changes');
     onCandidate?.([...changedFiles]);
@@ -250,7 +300,7 @@ export async function prepareVerification(scope: RepairScope, signal: AbortSigna
     } catch {
       verifySignal.throwIfAborted();
     }
-    const checked = await snapshot(scope, verifySignal, baseline);
+    const checked = await readWorkspace(verifySignal);
     inspect(checked);
     if (changed(repaired, checked).length) throw new VerificationError('verification_changed_workspace');
     if (!execution || (execution.docker && !['passed', 'tests_failed'].includes(execution.docker.outcome))) {
@@ -265,13 +315,13 @@ export async function prepareVerification(scope: RepairScope, signal: AbortSigna
   }
 
   async function assertBaseline(signal: AbortSignal) {
-    const current = await snapshot(scope, signal, baseline);
+    const current = await readWorkspace(signal);
     if (current.head !== baseline.head) throw new VerificationError('head_changed');
     if (changed(baseline, current).length) throw new VerificationError('workspace_changed_before_repair');
   }
 
   async function assertFailedCandidate(signal: AbortSignal) {
-    if (!failed || changed(failed.snapshot, await snapshot(scope, signal, baseline)).length) {
+    if (!failed || changed(failed.snapshot, await readWorkspace(signal)).length) {
       throw new VerificationError('verification_changed_workspace');
     }
     return failed;
@@ -279,6 +329,27 @@ export async function prepareVerification(scope: RepairScope, signal: AbortSigna
 
   return {
     baselineCommit: baseline.head,
+    manifest: () => manifest(baseline),
+    canReconcile: () => originals?.size === scope.editableFiles.length,
+    baselineFingerprint: fingerprint(baseline),
+    async checkScannerWorkspace(signal: AbortSignal, expected: string, captureAdditions: boolean) {
+      // Only the trusted scanner boundary captures new probes; regular observations require prior approval.
+      const additions: ScannerProbe[] | undefined = captureAdditions ? [] : undefined;
+      const current = await readWorkspace(signal, undefined, additions);
+      if (current.head !== baseline.head) throw new VerificationError('head_changed');
+      if (changed(baseline, current).some((path) => tests.has(path))) throw new VerificationError('tests_changed');
+      if (fingerprint(current) !== expected) throw new VerificationError('verification_changed_workspace');
+      return additions ?? [];
+    },
+    async observe(signal: AbortSignal) {
+      const current = await readWorkspace(signal);
+      if (current.head !== baseline.head) throw new VerificationError('head_changed');
+      const changes = changed(baseline, current);
+      if (changes.some((path) => tests.has(path))) throw new VerificationError('tests_changed');
+      return { fingerprint: fingerprint(current), disposition: changes.length === 0 ? 'baseline' as const
+        : changes.every((path) => editable.has(path) && current.entries.get(path)?.kind === 'file'
+          && current.entries.get(path)?.mode === baseline.entries.get(path)?.mode) ? 'source_changed' as const : 'unauthorized_changes' as const };
+    },
     failedFiles: () => failed && [...failed.files],
     async assertFailedCandidate(signal: AbortSignal) { await assertFailedCandidate(signal); },
     async reconcileFailedCandidate(signal: AbortSignal) {
@@ -295,7 +366,7 @@ export async function prepareVerification(scope: RepairScope, signal: AbortSigna
     },
     assertBaseline,
     async assertVerified(signal: AbortSignal) {
-      if (!verified || changed(verified, await snapshot(scope, signal, baseline)).length) {
+      if (!verified || changed(verified, await readWorkspace(signal)).length) {
         throw new VerificationError('verification_changed_workspace');
       }
     },

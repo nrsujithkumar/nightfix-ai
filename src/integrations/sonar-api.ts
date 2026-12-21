@@ -228,9 +228,9 @@ export function createSonarClient(configuration: SonarTarget & { readonly readTo
         throw new SonarError('analysis_not_current');
       }
     },
-    async gate(project: string, taskId: string, signal: AbortSignal): Promise<GateStatus> {
+    async gate(project: string, taskId: string, signal: AbortSignal, pinnedAnalysisId?: string): Promise<GateStatus> {
       authorize(project);
-      const analysisId = analysesByTask.get(taskId);
+      const analysisId = pinnedAnalysisId === undefined ? analysesByTask.get(taskId) : id(pinnedAnalysisId);
       if (!analysisId) throw new SonarError('analysis_not_current');
       const { projectStatus } = await get('/api/qualitygates/project_status', { analysisId }, signal);
       return oneOf(object(projectStatus).status, ['OK', 'WARN', 'ERROR', 'NONE']);

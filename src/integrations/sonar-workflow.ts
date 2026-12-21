@@ -11,6 +11,8 @@ import {
   type CeStatus, type GateStatus, type SonarFailure, type SonarIssue, type SonarTarget,
 } from './sonar-api.js';
 import { contains, createSonarScanner, type ScanRunner } from './sonar-scanner.js';
+import type { DurableRun } from '../recovery/run.js';
+import type { DockerReservation } from './docker-verifier.js';
 
 const supportedRules = new Set(['javascript:S1143', 'typescript:S1143']);
 const active = new Set<string>();
@@ -81,7 +83,8 @@ export interface SonarWorkflowOptions extends Omit<NightFixWorkflowOptions, 'run
   readonly readToken: string;
   readonly analysisToken: string;
   /** Trusted host-provisioned sandbox. No default executes source files. */
-  readonly isolatedVerification?: { readonly run: TestRunner; readonly preflight?: (signal: AbortSignal) => Promise<void> };
+  readonly isolatedVerification?: { readonly run: TestRunner; readonly preflight?: (signal: AbortSignal) => Promise<void>;
+    readonly recover?: (reservation: DockerReservation, signal: AbortSignal) => Promise<'removed' | 'unconfirmed'> };
 }
 export interface SonarWorkflowBoundaries extends WorkflowBoundaries {
   readonly transport?: typeof fetch;
@@ -95,7 +98,8 @@ export async function createSonarWorkflow(options: SonarWorkflowOptions, boundar
   const { workspacePath } = options.scope;
   const scope = { ...options.scope, editableFiles: [...options.scope.editableFiles], testFiles: [...options.scope.testFiles] };
   const { run: runTests, preflight: preflightTests } = options.isolatedVerification ?? {};
-  const { analysisToken, readToken, scannerPackagePath, tirion, budget = new RoutingBudget(), onCheckpoint } = options;
+  const { analysisToken, readToken, scannerPackagePath, tirion, recovery, onCheckpoint } = options;
+  const budget = recovery?.budget ?? options.budget ?? new RoutingBudget();
   if (readToken === analysisToken || !scope.editableFiles.every(allowedSource)) throw new SonarError('invalid_configuration');
   validateToken(readToken);
   validateToken(analysisToken);
@@ -107,7 +111,7 @@ export async function createSonarWorkflow(options: SonarWorkflowOptions, boundar
 
   return { async run(signal = new AbortController().signal): Promise<SonarRunResult> {
     const start = performance.now();
-    const attemptId = randomUUID();
+    const attemptId = recovery?.attemptId ?? randomUUID();
     const evidence: RunEvidence = { projectKey, attemptId, startedAt: new Date().toISOString(), durationMs: 0, stage: 'preflight' };
     const runSignal = AbortSignal.any([signal, AbortSignal.timeout(18 * 60_000)]);
     const finish = (error?: unknown): SonarRunResult => {
@@ -133,9 +137,11 @@ export async function createSonarWorkflow(options: SonarWorkflowOptions, boundar
       if (authorizedRoot !== tirion.authorizedRoot || !contains(authorizedRoot, workspacePath) || authorizedRoot === workspacePath) {
         throw new SonarError('invalid_configuration');
       }
-      const baseline = await prepareVerification(scope, runSignal);
+      const saved = recovery && await recovery.once('baseline', async () => (await prepareVerification(scope, runSignal)).manifest());
+      const baseline = await prepareVerification(scope, runSignal, false, saved, recovery?.scannerProbes);
       const revision = evidence.revision = baseline.baselineCommit;
-      await preflightTests?.(runSignal);
+      if (recovery && preflightTests) await recovery.once('docker-preflight', async () => { await preflightTests(runSignal); return true as const; });
+      else await preflightTests?.(runSignal);
       const health = await client.health(runSignal);
       evidence.serverVersion = health.version;
       const analyze = async (stage: 'baseline' | 'rescan', callSignal: AbortSignal) => {
@@ -144,16 +150,42 @@ export async function createSonarWorkflow(options: SonarWorkflowOptions, boundar
         const record: AnalysisEvidence = { buildString, startedAt: new Date().toISOString() };
         evidence[stage] = record;
         try {
-          const { taskId } = await scan({ revision, buildString }, callSignal);
-          if (!sonarId.test(taskId) || taskId === (stage === 'rescan' ? evidence.baseline?.taskId : undefined)) {
-            throw new SonarError('scanner_receipt_invalid');
+          const scanKey = `${stage}-scan` as const;
+          const validateReceipt = ({ taskId }: { taskId: string }) => {
+            if (!sonarId.test(taskId) || taskId === (stage === 'rescan' ? evidence.baseline?.taskId : undefined)) {
+              throw new SonarError('scanner_receipt_invalid');
+            }
+            return { taskId };
+          };
+          const savedTask = recovery?.reuse(scanKey);
+          let receipt = savedTask;
+          if (!receipt) {
+            const expected = stage === 'baseline' ? baseline.baselineFingerprint
+              : (recovery?.entry('retry-verification') ?? recovery?.entry('verification'))?.receipt?.fingerprint;
+            if (recovery) {
+              if (!expected) throw new VerificationError('verification_changed_workspace');
+              await baseline.checkScannerWorkspace(callSignal, expected, false);
+              recovery.begin(scanKey);
+            }
+            const persist = recovery && ((result: { taskId: string }) => recovery.complete(scanKey, validateReceipt(result)));
+            receipt = validateReceipt(await scan({ revision, buildString }, callSignal, persist, recovery?.scannerStaging(scanKey)));
+            if (recovery && expected) {
+              if (!recovery.entry(scanKey)?.completedAt) recovery.complete(scanKey, receipt);
+              // Persist only probes first seen after this scanner call; never infer ownership on resume.
+              recovery.recordScannerProbes(scanKey, await baseline.checkScannerWorkspace(callSignal, expected, true));
+            }
           }
+          const { taskId } = receipt;
           record.taskId = taskId;
-          const analysisId = record.analysisId = await client.waitForTask(projectKey, taskId, (status) => { record.ceStatus = status; }, callSignal);
+          const poll = async () => ({ analysisId: await client.waitForTask(projectKey, taskId, (status) => { record.ceStatus = status; }, callSignal) });
+          const { analysisId } = recovery ? await recovery.once(`${stage}-analysis`, poll) : await poll();
+          record.analysisId = analysisId;
           if (stage === 'rescan' && analysisId === evidence.baseline?.analysisId) throw new SonarError('analysis_not_current');
           const assertCurrent = () => client.assertCurrent(projectKey, analysisId, revision, buildString, callSignal);
-          await assertCurrent();
-          record.gate = await client.gate(projectKey, taskId, callSignal);
+          // Once a rescan has been submitted the baseline need not be the latest analysis.
+          if (stage !== 'baseline' || !recovery?.entry('rescan-scan')) await assertCurrent();
+          const gate = async () => ({ gate: await client.gate(projectKey, taskId, callSignal, recovery && analysisId) });
+          record.gate = (recovery ? await recovery.once(`${stage}-gate`, gate) : await gate()).gate;
           return { analysisId, gate: record.gate, assertCurrent };
         } finally {
           record.durationMs = Math.round(performance.now() - start);
@@ -162,20 +194,23 @@ export async function createSonarWorkflow(options: SonarWorkflowOptions, boundar
       evidence.stage = 'baseline';
       const baselineAnalysis = await analyze('baseline', runSignal);
       evidence.stage = 'discovery';
-      const issues = await client.discover(projectKey, runSignal);
-      await baselineAnalysis.assertCurrent();
-      await baseline.assertBaseline(runSignal);
-      const { issue, finding } = selectSonarIssue(issues, projectKey, scope.editableFiles, revision, baselineAnalysis.analysisId);
+      const discover = async () => {
+        const issues = await client.discover(projectKey, runSignal);
+        await baselineAnalysis.assertCurrent();
+        await baseline.assertBaseline(runSignal);
+        return selectSonarIssue(issues, projectKey, scope.editableFiles, revision, baselineAnalysis.analysisId);
+      };
+      const { issue, finding } = recovery ? await recovery.once('discovery', discover) : await discover();
       evidence.issue = finding;
       const sourcePath = join(workspacePath, finding.file);
       // This file was pinned as an existing regular, non-linked file by prepareVerification.
       const source = await readFile(sourcePath, 'utf8');
-      if (source.split(/\r\n|\r|\n/).length < finding.line) throw new SonarError('ambiguous_issue');
+      if (!recovery?.entry('repair') && source.split(/\r\n|\r|\n/).length < finding.line) throw new SonarError('ambiguous_issue');
       if (hasSuppression.test(source)) throw new SonarError('suppression_detected');
-      await baseline.assertBaseline(runSignal);
+      if (!recovery?.entry('repair')) await baseline.assertBaseline(runSignal);
       const workflow = createNightFixWorkflow({
         scope: { ...scope, editableFiles: [finding.file], expectedBaseline: revision }, tirion, budget, onCheckpoint,
-        verificationSuiteId, advisory: options.advisory,
+        verificationSuiteId, advisory: options.advisory, recovery,
         async runTests(workspace, testSignal, hashes) {
           if (hasSuppression.test(await readFile(sourcePath, 'utf8'))) {
             budget.recordSafetyStop(finding.issueId, 'unsafe_diff');
@@ -188,7 +223,8 @@ export async function createSonarWorkflow(options: SonarWorkflowOptions, boundar
           evidence.stage = 'rescan';
           try {
             const analysis = await analyze('rescan', rescanSignal);
-            evidence.issueFixed = await client.isFixed(projectKey, issue, rescanSignal);
+            const fixed = () => client.isFixed(projectKey, issue, rescanSignal);
+            evidence.issueFixed = recovery ? await recovery.once('issue-fixed', fixed) : await fixed();
             await analysis.assertCurrent();
             if (analysis.gate !== 'OK') throw new SonarError('quality_gate_failed');
             if (!evidence.issueFixed) throw new SonarError('issue_unresolved');

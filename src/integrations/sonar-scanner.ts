@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
-import { lstat, mkdtemp, open, realpath, rm } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { lstat, mkdir, mkdtemp, open, realpath, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import { absolutePath } from './tirion.js';
@@ -9,7 +10,9 @@ import { openScanTransport } from './sonar-scan-transport.js';
 
 export interface ScanRequest { readonly revision: string; readonly buildString: string }
 export interface ScanReceipt { readonly taskId: string }
-export type ScanRunner = (request: ScanRequest, signal: AbortSignal) => Promise<ScanReceipt>;
+interface ScanStagingJournal { reserve(scratch: string): void; removed(): void }
+export type ScanRunner = (request: ScanRequest, signal: AbortSignal, onReceipt?: (receipt: ScanReceipt) => void,
+  staging?: ScanStagingJournal) => Promise<ScanReceipt>;
 export type ProcessBoundary = (command: string, args: readonly string[], options: {
   cwd: string; env: NodeJS.ProcessEnv; signal: AbortSignal; timeoutMs: number;
 }) => Promise<TestExecution>;
@@ -101,7 +104,7 @@ export async function createSonarScanner(options: ScannerOptions, runProcess: Pr
     if (contains(workspacePath, node) || contains(workspacePath, scratchRoot)) throw new Error();
   } catch { throw new SonarError('invalid_configuration'); }
 
-  return async ({ revision, buildString }, signal) => {
+  return async ({ revision, buildString }, signal, onReceipt, staging) => {
     validateToken(analysisToken);
     if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(revision) || !sonarId.test(buildString)) throw new SonarError('invalid_configuration');
     signal.throwIfAborted();
@@ -109,7 +112,12 @@ export async function createSonarScanner(options: ScannerOptions, runProcess: Pr
     // redirect the scanner, expand ${env.SONAR_TOKEN}, change source scope, or execute custom tools.
     await lstat(join(workspacePath, 'sonar-project.properties')).then(() => { throw new SonarError('invalid_configuration'); },
       (error: NodeJS.ErrnoException) => { if (error.code !== 'ENOENT') throw new SonarError('invalid_configuration'); });
-    const scratch = await mkdtemp(join(scratchRoot, 'nightfix-sonar-')).catch(() => { throw new SonarError('scanner_failed'); });
+    let scratch: string;
+    if (staging) {
+      scratch = join(scratchRoot, `nightfix-sonar-${randomUUID()}`);
+      staging.reserve(scratch);
+      await mkdir(scratch, { mode: 0o700 }).catch(() => { throw new SonarError('scanner_failed'); });
+    } else scratch = await mkdtemp(join(scratchRoot, 'nightfix-sonar-')).catch(() => { throw new SonarError('scanner_failed'); });
     let transport: Awaited<ReturnType<typeof openScanTransport>> | undefined;
     try {
       transport = await openScanTransport(target.serverUrl);
@@ -131,16 +139,20 @@ export async function createSonarScanner(options: ScannerOptions, runProcess: Pr
       signal.throwIfAborted();
       transport.assertNoViolation();
       if (execution.exitCode !== 0 || execution.signal !== null) throw new SonarError('scanner_failed');
+      let receipt: ScanReceipt;
       try {
         const text = await boundedText(report, 8_192);
         if (text.includes(analysisToken)) throw new Error();
         // Some servers advertise a configured public root in scanner metadata. Never follow it.
-        try { return parseScannerReceipt(text, { ...target, serverUrl: transport.origin }); }
-        catch { return parseScannerReceipt(text, target); }
+        try { receipt = parseScannerReceipt(text, { ...target, serverUrl: transport.origin }); }
+        catch { receipt = parseScannerReceipt(text, target); }
       } catch { throw new SonarError('scanner_receipt_invalid'); }
+      onReceipt?.(receipt);
+      return receipt;
     } finally {
       await transport?.close();
-      await rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+      const removed = await rm(scratch, { recursive: true, force: true }).then(() => true, () => false);
+      if (removed) staging?.removed();
     }
   };
 }

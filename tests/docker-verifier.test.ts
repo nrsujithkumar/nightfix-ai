@@ -1,17 +1,18 @@
 import assert from 'node:assert/strict';
 import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, sep } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { checkStage, checkoutSource, checkoutTest, parseCheckoutTap, stageCheckout } from '../src/integrations/docker-fixture.js';
 import { dockerEnvironment, DockerProcessError, runDockerProcess, type DockerProcess } from '../src/integrations/docker-process.js';
-import { checkoutDockerImage, createCheckoutDockerVerifier } from '../src/integrations/docker-verifier.js';
+import { checkoutDockerImage, createCheckoutDockerVerifier, type DockerReservation } from '../src/integrations/docker-verifier.js';
 import { bad, candidateHashes, checkoutTests, fakeDocker, fakeId, fakeImageId, fixed, fixtureTap, ok, seeded, state, unhandled } from './checkout-docker-fixture.js';
 
 const signal = new AbortController().signal;
 const node = realpathSync(process.execPath);
 
-async function fixture(t: TestContext, override?: DockerProcess, source = fixed) {
+async function fixture(t: TestContext, override?: DockerProcess, source = fixed,
+    reserve?: (reservation: DockerReservation) => void) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'nightfix-docker-test-')));
   const repo = join(root, 'repo');
   mkdirSync(join(repo, 'src'), { recursive: true });
@@ -26,7 +27,8 @@ async function fixture(t: TestContext, override?: DockerProcess, source = fixed)
     for (const [, , { cwd }] of fake.calls) rmSync(cwd, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
   });
-  return { root, repo, options, ...fake, verifier: await createCheckoutDockerVerifier(options, fake.boundary), hashes: candidateHashes(repo) };
+  const verifier = await createCheckoutDockerVerifier(options, fake.boundary, reserve && { reserve });
+  return { root, repo, options, ...fake, verifier, hashes: candidateHashes(repo) };
 }
 
 const stageFrom = (args: readonly string[]) => /^type=bind,source=(.*),target=/.exec(args[args.indexOf('--mount') + 1])![1];
@@ -237,6 +239,159 @@ test('ambiguous create cleans by unique name and retains recovery metadata if re
       assert.deepEqual(evidence.cleanup, { container: 'unconfirmed', staging: 'retained' });
     } else assert.equal(evidence.recoveryFile, undefined);
   }
+});
+
+test('reserves the exact private staging path before it exists or Docker is invoked', async (t) => {
+  const reservations: DockerReservation[] = [];
+  const { repo, verifier, hashes, calls } = await fixture(t, async (_exe, args) => {
+    assert.equal(reservations.length, 1);
+    if (args[5] === 'create') {
+      assert.equal(args[args.indexOf('--name') + 1], reservations[0].containerName);
+      assert.equal(stageFrom(args), join(reservations[0].scratch, 'material'));
+      assert.ok(existsSync(stageFrom(args)));
+    }
+    throw unhandled;
+  }, fixed, (reservation) => {
+    assert.equal(calls.length, 0);
+    assert.equal(dirname(reservation.scratch), realpathSync(tmpdir()));
+    assert.ok(!existsSync(reservation.scratch));
+    reservations.push(reservation);
+  });
+  const evidence = (await verifier.run(repo, signal, hashes)).docker!;
+  assert.equal(evidence.outcome, 'passed');
+  assert.equal(evidence.containerName, reservations[0].containerName);
+  assert.ok(!existsSync(reservations[0].scratch));
+});
+
+test('reservation failure or scratch collision prevents all Docker calls without deleting the path', async (t) => {
+  for (const collision of [false, true]) {
+    let reserved: DockerReservation | undefined;
+    const { repo, verifier, hashes, calls } = await fixture(t, undefined, fixed, (reservation) => {
+      reserved = reservation;
+      if (!collision) throw new Error('journal unavailable');
+      mkdirSync(reservation.scratch);
+      t.after(() => rmSync(reservation.scratch, { recursive: true, force: true }));
+      writeFileSync(join(reservation.scratch, 'sentinel'), 'not ours');
+    });
+    const evidence = (await verifier.run(repo, signal, hashes)).docker!;
+    assert.equal(evidence.outcome, 'isolation_failed');
+    assert.deepEqual(evidence.cleanup, { container: 'not_created', staging: 'not_created' });
+    assert.equal(calls.length, 0);
+    assert.ok(reserved);
+    if (collision) assert.equal(readFileSync(join(reserved.scratch, 'sentinel'), 'utf8'), 'not ours');
+    else assert.ok(!existsSync(reserved.scratch));
+  }
+});
+
+const ownedMount = (reservation: DockerReservation) => ({ Type: 'bind', Source: join(reservation.scratch, 'material'), Destination: '/work', RW: false });
+const ownedInspection = (reservation: DockerReservation) => [fakeId, `/${reservation.containerName}`, reservation.containerName, [ownedMount(reservation)]];
+
+test('durable cleanup treats absence as ambiguous and recovery requires confirmed exact-ID removal', async (t) => {
+  let reserved!: DockerReservation;
+  let response = bad('absent');
+  let confirmRemoval = false;
+  const { repo, verifier, hashes, calls, options, boundary } = await fixture(t, async (_exe, args) => {
+    if (args[5] === 'create') throw new DockerProcessError('timeout');
+    if (args[4] === 'container' && args[5] === 'inspect') {
+      assert.equal(args.at(-1), reserved.containerName);
+      assert.match(args[args.indexOf('--format') + 1], /io\.nightfix\.verification/);
+      return response;
+    }
+    if (args[5] === 'rm' && !confirmRemoval) return ok(reserved.containerName);
+    throw unhandled;
+  }, fixed, (reservation) => { reserved = reservation; });
+  const evidence = (await verifier.run(repo, signal, hashes)).docker!;
+  assert.equal(evidence.outcome, 'cleanup_failed');
+  assert.deepEqual(evidence.cleanup, { container: 'unconfirmed', staging: 'retained' });
+  assert.ok(existsSync(reserved.scratch));
+  assert.equal(calls.at(-1)?.[1][5], 'inspect');
+  assert.ok(!calls.some(([, args]) => args[5] === 'rm'));
+
+  const restarted = await createCheckoutDockerVerifier(options, boundary);
+  assert.equal(await restarted.recover(reserved, signal), 'unconfirmed');
+  assert.ok(!calls.some(([, args]) => args[5] === 'rm'));
+  assert.ok(existsSync(reserved.scratch));
+
+  response = ok(JSON.stringify(ownedInspection(reserved)));
+  assert.equal(await restarted.recover(reserved, signal), 'unconfirmed');
+  assert.ok(existsSync(reserved.scratch));
+  confirmRemoval = true;
+  const recoveryStart = calls.length;
+  assert.equal(await restarted.recover(reserved, signal), 'removed');
+  assert.ok(!existsSync(reserved.scratch));
+  const [createContext, inspect, remove] = calls.slice(recoveryStart);
+  assert.equal(calls.length - recoveryStart, 3);
+  assert.deepEqual(createContext[1].slice(2), ['context', 'create', 'desktop-linux', '--docker', 'host=npipe:////./pipe/dockerDesktopLinuxEngine']);
+  assert.equal(inspect[1].at(-1), reserved.containerName);
+  assert.deepEqual(remove[1].slice(2), ['--context', 'desktop-linux', 'container', 'rm', '--force', '--volumes', fakeId]);
+  for (const [, args, { cwd, env }] of calls.slice(recoveryStart)) {
+    assert.notEqual(cwd, reserved.scratch);
+    assert.equal(args[1], join(cwd, 'config'));
+    assert.deepEqual(env, dockerEnvironment());
+    assert.ok(!existsSync(cwd));
+  }
+  assert.equal(await restarted.recover(reserved, signal), 'unconfirmed');
+});
+
+test('durable recovery cannot remove a container with mismatched ownership or after cancellation', async (t) => {
+  let reserved!: DockerReservation;
+  let response = bad();
+  let abort: (() => void) | undefined;
+  const { repo, verifier, hashes, calls } = await fixture(t, async (_exe, args) => {
+    if (args[5] === 'create') throw new DockerProcessError('timeout');
+    if (args[4] === 'container' && args[5] === 'inspect') { abort?.(); return response; }
+    throw unhandled;
+  }, fixed, (reservation) => { reserved = reservation; });
+  await verifier.run(repo, signal, hashes);
+  const mount = ownedMount(reserved);
+  const mismatches = [
+    ['not-a-full-id', `/${reserved.containerName}`, reserved.containerName, [mount]],
+    [fakeId, `/another-${reserved.containerName}`, reserved.containerName, [mount]],
+    [fakeId, `/${reserved.containerName}`, 'another-label', [mount]],
+    [fakeId, `/${reserved.containerName}`, reserved.containerName, [{ ...mount, Source: repo }]],
+    [fakeId, `/${reserved.containerName}`, reserved.containerName, [{ ...mount, Destination: '/different' }]],
+    [fakeId, `/${reserved.containerName}`, reserved.containerName, [{ ...mount, RW: true }]],
+    [fakeId, `/${reserved.containerName}`, reserved.containerName, [{ ...mount, Type: 'volume' }]],
+  ];
+  for (const mismatch of mismatches) {
+    response = ok(JSON.stringify(mismatch));
+    assert.equal(await verifier.recover(reserved, signal), 'unconfirmed');
+    assert.ok(existsSync(reserved.scratch));
+  }
+  response = ok(JSON.stringify(ownedInspection(reserved)));
+  const controller = new AbortController();
+  abort = () => controller.abort();
+  assert.equal(await verifier.recover(reserved, controller.signal), 'unconfirmed');
+  assert.ok(!calls.some(([, args]) => args[5] === 'rm'));
+  assert.ok(existsSync(reserved.scratch));
+});
+
+test('durable recovery rejects unsafe paths and directory links before contacting Docker', async (t) => {
+  let reserved!: DockerReservation;
+  const { root, repo, verifier, hashes, calls } = await fixture(t, async (_exe, args) => {
+    if (args[5] === 'create') throw new DockerProcessError('timeout');
+    if (args[4] === 'container' && args[5] === 'inspect') return bad();
+    throw unhandled;
+  }, fixed, (reservation) => { reserved = reservation; });
+  await verifier.run(repo, signal, hashes);
+  const before = calls.length;
+  const material = join(reserved.scratch, 'material');
+  for (const invalid of [{ ...reserved, scratch: root }, { ...reserved, scratch: material }, { ...reserved, containerName: 'other-name' },
+    { ...reserved, scratch: `${dirname(reserved.scratch)}${sep}.${sep}${reserved.scratch.split(sep).at(-1)}` }]) {
+    assert.equal(await verifier.recover(invalid, signal), 'unconfirmed');
+  }
+  assert.equal(calls.length, before);
+  await t.test('refuses junction or symlink redirection', async (linkTest) => {
+    rmSync(material, { recursive: true });
+    const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+    if (!makeLink(() => symlinkSync(repo, material, linkType), linkTest)) return;
+    assert.equal(await verifier.recover(reserved, signal), 'unconfirmed');
+    rmSync(reserved.scratch, { recursive: true });
+    if (!makeLink(() => symlinkSync(root, reserved.scratch, linkType), linkTest)) return;
+    assert.equal(await verifier.recover(reserved, signal), 'unconfirmed');
+    assert.equal(calls.length, before);
+    assert.equal(readFileSync(join(repo, checkoutSource), 'utf8'), fixed);
+  });
 });
 
 test('the real process boundary caps both streams and handles timeout, spawn failure and abort', async () => {

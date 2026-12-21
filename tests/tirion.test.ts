@@ -288,10 +288,14 @@ test('handles synchronous launch failures, process errors, nonzero exits, and si
   const scenarios = [
     { code: 'process_error', finish: (child: MockChild) => child.emit('error', sensitiveError) },
     { code: 'process_error', finish: (child: MockChild) => child.stderr.emit('error', sensitiveError) },
-    { code: 'process_exit', exitCode: 17, finish: (child: MockChild) => child.close(undefined, 17) },
+    { code: 'process_exit', exitCode: 17, finish(child: MockChild) {
+      child.stderr.write('private stderr');
+      child.close(JSON.stringify({ ...validResult, exit_code: 17, outcome: { status: 'failed', reason: 'private reason' },
+        final_text: 'private output' }), 17);
+    } },
     // Tirion also uses 143 for termination unrelated to the deadline.
-    { code: 'process_exit', exitCode: 143, finish: (child: MockChild) => child.close(undefined, 143) },
-    { code: 'process_exit', finish: (child: MockChild) => child.close(undefined, null, 'SIGTERM') },
+    { code: 'process_exit', exitCode: 143, finish: (child: MockChild) => child.close('private malformed stdout', 143) },
+    { code: 'process_exit', finish: (child: MockChild) => child.close('', null, 'SIGTERM') },
   ] as const;
   for (const scenario of scenarios) {
     const { runner, child, started } = setup(t);
@@ -301,7 +305,13 @@ test('handles synchronous launch failures, process errors, nonzero exits, and si
     scenario.finish(child);
     await failure;
   }
-  assert.doesNotMatch(readFileSync(logFile, 'utf8'), /private OS path/);
+  const log = readFileSync(logFile, 'utf8');
+  assert.deepEqual(log.split('\n').filter((line) => line.includes('process_exit')).map((line) => JSON.parse(line).message), [
+    'Repair rejected: process_exit exitCode=17 signal=none reportedStatus=failed reportedModelSteps=2',
+    'Repair rejected: process_exit exitCode=143 signal=none',
+    'Repair rejected: process_exit exitCode=none signal=SIGTERM',
+  ]);
+  assert.doesNotMatch(log, /private |session-placeholder/);
 });
 
 test('rejects invalid operator limits and oversized or blank prompts before launch', async (t) => {

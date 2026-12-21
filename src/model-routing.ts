@@ -94,7 +94,7 @@ export class RoutingBudget {
   #cloudPending = false;
   #cloudStop?: CloudStop;
 
-  constructor(options: RoutingOptions = {}) {
+  constructor(options: RoutingOptions = {}, private readonly onChange?: (snapshot: RoutingSnapshot) => void) {
     const budgets = { ...budgetCaps, ...options.budgets };
     for (const key of Object.keys(budgetCaps) as (keyof Budgets)[]) {
       if (!Number.isSafeInteger(budgets[key]) || budgets[key] < 0 || budgets[key] > budgetCaps[key]) {
@@ -102,6 +102,16 @@ export class RoutingBudget {
       }
     }
     this.#options = { budgets, cloudEnabled: options.cloudEnabled === true, architectEnabled: options.architectEnabled === true };
+  }
+
+  static restore(state: RoutingSnapshot, onChange?: (snapshot: RoutingSnapshot) => void): RoutingBudget {
+    const ledger = new RoutingBudget(state, onChange);
+    for (const issue of state.issues) ledger.#issues.set(issue.issueId, { ...issue });
+    ledger.#professor = state.professor;
+    ledger.#architect = state.architect;
+    ledger.#cloudPending = state.cloudPending;
+    ledger.#cloudStop = state.cloudStop;
+    return ledger;
   }
 
   snapshot(): RoutingSnapshot {
@@ -118,6 +128,7 @@ export class RoutingBudget {
     const issue = this.#issues.get(issueId) ?? { issueId, local: 0, professor: 0 };
     issue.stopped ??= reason;
     this.#issues.set(issueId, issue);
+    this.onChange?.(this.snapshot());
   }
 
   reserve(input: RoutingInput, expected: Role):
@@ -130,17 +141,20 @@ export class RoutingBudget {
     this.#issues.set(input.issueId, issue);
     if (expected === 'local') {
       issue.local++;
+      this.onChange?.(this.snapshot());
       return { reserved: true, decision, finish: () => {} };
     }
     if (expected === 'professor') { issue.professor++; this.#professor++; }
     else { this.#architect++; }
     this.#cloudPending = true;
+    this.onChange?.(this.snapshot());
     let finished = false;
     return { reserved: true, decision, finish: (stop) => {
       if (finished) return;
       finished = true;
       this.#cloudStop ??= stop;
       this.#cloudPending = false;
+      this.onChange?.(this.snapshot());
     } };
   }
 }

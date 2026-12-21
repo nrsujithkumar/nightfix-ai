@@ -41,6 +41,7 @@ export type TirionRunner = (
   cwd: string,
   ollamaContextTokens?: number,
 ) => {
+  readonly pid?: number;
   readonly stdin: Writable;
   readonly stdout: Readable;
   readonly stderr: Readable;
@@ -61,6 +62,19 @@ export const spawnTirion: TirionRunner = (executable, args, cwd, ollamaContextTo
   stdio: ['pipe', 'pipe', 'pipe'],
   windowsHide: true,
 });
+
+export function observeTirionSpawn(record: (pid: number) => void, runner: TirionRunner = spawnTirion): TirionRunner {
+  return (...args) => {
+    const child = runner(...args);
+    try { if (child.pid !== undefined) record(child.pid); }
+    catch (error) {
+      child.on('error', () => undefined);
+      child.kill('SIGKILL');
+      throw error;
+    }
+    return child;
+  };
+}
 
 type OutcomeStatus = 'completed' | 'incomplete' | 'failed' | 'cancelled';
 type TokenField = 'input_tokens' | 'output_tokens' | 'reasoning_output_tokens'
@@ -331,6 +345,17 @@ export function decodeTirionOutput(output: Buffer): string {
   }
 }
 
+function exitDiagnostics({ code, signal, stdout }: Awaited<ReturnType<typeof runTirionProcess>>): string {
+  const processExit = ` exitCode=${code ?? 'none'} signal=${signal ?? 'none'}`;
+  try {
+    const { outcome, model_steps } = parseTirionResult(decodeTirionOutput(stdout));
+    return `${processExit} reportedStatus=${outcome.status} reportedModelSteps=${model_steps}`;
+  } catch {
+    // Failed children need not return a receipt. Never log stdout, stderr or a free-form reason.
+    return processExit;
+  }
+}
+
 export function createTirionAdapter(options: TirionAdapterOptions, runner: TirionRunner = spawnTirion) {
   const executable = absolutePath(options.executablePath, 'invalid_configuration');
   const root = absolutePath(options.authorizedRoot, 'invalid_configuration');
@@ -349,6 +374,7 @@ export function createTirionAdapter(options: TirionAdapterOptions, runner: Tirio
 
   return {
     async repair({ workspacePath, prompt, signal }: TirionRepairRequest): Promise<TirionRepairResult> {
+      let diagnostics = '';
       try {
         if (signal?.aborted) throw new TirionError('cancelled');
         if (prompt.length > 64 * 1024 || Buffer.byteLength(prompt) > 64 * 1024 || !prompt.trim()) {
@@ -361,6 +387,7 @@ export function createTirionAdapter(options: TirionAdapterOptions, runner: Tirio
         const processResult = await runTirionProcess(run, executable, buildArgs(workspace, limits), workspace, limits, input, signal);
         if (processResult.code !== 0 || processResult.signal !== null) {
           // Exit 143 also covers SIGTERM and updates; only the host deadline proves a timeout.
+          diagnostics = exitDiagnostics(processResult);
           throw new TirionError('process_exit', processResult.code ?? undefined);
         }
         const result = parseTirionResult(decodeTirionOutput(processResult.stdout));
@@ -377,7 +404,7 @@ export function createTirionAdapter(options: TirionAdapterOptions, runner: Tirio
         };
       } catch (error) {
         const failure = error instanceof TirionError ? error : new TirionError('process_error');
-        logger.warn(`Repair rejected: ${failure.code}`);
+        logger.warn(`Repair rejected: ${failure.code}${diagnostics}`);
         throw failure;
       }
     },
