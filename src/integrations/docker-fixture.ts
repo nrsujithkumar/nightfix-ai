@@ -75,7 +75,8 @@ export async function stageCheckout(workspace: string, stage: string, signal: Ab
 
 export async function checkStage(stage: string, signal: AbortSignal, hashes: CandidateHashes) {
   await checkedDirectory(stage);
-  if ((await readdir(stage)).sort().join('/') !== 'src/tests') throw new Error('unexpected_stage');
+  const names = await readdir(stage);
+  if (names.length !== 2 || !names.includes('src') || !names.includes('tests')) throw new Error('unexpected_stage');
   await readCheckoutMaterial(stage, signal, hashes);
 }
 

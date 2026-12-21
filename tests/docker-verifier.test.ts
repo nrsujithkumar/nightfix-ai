@@ -3,7 +3,7 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { checkoutSource, checkoutTest, parseCheckoutTap } from '../src/integrations/docker-fixture.js';
+import { checkStage, checkoutSource, checkoutTest, parseCheckoutTap, stageCheckout } from '../src/integrations/docker-fixture.js';
 import { dockerEnvironment, DockerProcessError, runDockerProcess, type DockerProcess } from '../src/integrations/docker-process.js';
 import { checkoutDockerImage, createCheckoutDockerVerifier } from '../src/integrations/docker-verifier.js';
 import { bad, candidateHashes, checkoutTests, fakeDocker, fakeId, fakeImageId, fixed, fixtureTap, ok, seeded, state, unhandled } from './checkout-docker-fixture.js';
@@ -36,7 +36,7 @@ test('uses fixed restricted arguments, private local context, staged files and n
   const { verifier, repo, hashes, calls } = await fixture(t, async (_command, args) => {
     if (args[5] === 'create') {
       stage = stageFrom(args);
-      assert.deepEqual(readdirSync(stage).sort(), ['src', 'tests']);
+      assert.deepEqual(new Set(readdirSync(stage)), new Set(['src', 'tests']));
       assert.deepEqual(readdirSync(join(stage, 'src')), ['checkout.mjs']);
       assert.deepEqual(readdirSync(join(stage, 'tests')), ['checkout.test.mjs']);
       assert.equal(readFileSync(join(stage, checkoutSource), 'utf8'), fixed);
@@ -91,6 +91,22 @@ test('rejects external workspaces, non-pinned images, wrong requests and stale s
   assert.equal((await verifier.run(repo, signal, hashes)).docker?.outcome, 'isolation_failed');
   assert.equal(calls.length, 0);
 });
+
+for (const [kind, removeTests, addedName] of [
+  ['a missing entry', true, undefined],
+  ['an unexpected replacement entry', true, 'other'],
+  ['an extra entry', false, 'other'],
+  ['an incorrectly cased entry', true, 'Tests'],
+] as const) {
+  test(`rejects ${kind} in the staging directory`, async (t) => {
+    const { root, repo, hashes } = await fixture(t);
+    const stage = join(root, 'stage');
+    await stageCheckout(repo, stage, signal, hashes);
+    if (removeTests) rmSync(join(stage, 'tests'), { recursive: true });
+    if (addedName) mkdirSync(join(stage, addedName));
+    await assert.rejects(checkStage(stage, signal, hashes), { message: 'unexpected_stage' });
+  });
+}
 
 function makeLink(create: () => void, t: TestContext) {
   try { create(); return true; }
